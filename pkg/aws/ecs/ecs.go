@@ -87,6 +87,7 @@ func (e ECSImpl) UpdateTaskDefinitions(taskDef *ecs.TaskDefinition, image *strin
 		TaskRoleArn:             taskDef.TaskRoleArn,
 		ExecutionRoleArn:        taskDef.ExecutionRoleArn,
 		ProxyConfiguration:      taskDef.ProxyConfiguration,
+		RuntimePlatform:         taskDef.RuntimePlatform,
 	}
 
 	output, err := e.svc.RegisterTaskDefinition(input)
