@@ -63,7 +63,7 @@ func (d CodeDeployImpl) ListDeployments(codedeployApp, codedeployGroup *string) 
 	input := &codedeploy.ListDeploymentsInput{
 		ApplicationName:     codedeployApp,
 		DeploymentGroupName: codedeployGroup,
-		IncludeOnlyStatuses: []*string{aws.String("InProgress"), aws.String("Ready"), aws.String("Created"), aws.String("Queued")},
+		IncludeOnlyStatuses: []*string{aws.String("InProgress"), aws.String("Ready"), aws.String("Created"), aws.String("Queued"), aws.String("Baking")},
 	}
 
 	output, err := d.svc.ListDeployments(input)

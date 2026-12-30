@@ -23,9 +23,11 @@ type mockedCodedeploy struct {
 	StopDeploymentOut     codedeploy.StopDeploymentOutput
 	CreateDeploymentOut   codedeploy.CreateDeploymentOutput
 	GetDeploymentOut      codedeploy.GetDeploymentOutput
+	LastListDeploymentsIn *codedeploy.ListDeploymentsInput
 }
 
-func (m mockedCodedeploy) ListDeployments(input *codedeploy.ListDeploymentsInput) (*codedeploy.ListDeploymentsOutput, error) {
+func (m *mockedCodedeploy) ListDeployments(input *codedeploy.ListDeploymentsInput) (*codedeploy.ListDeploymentsOutput, error) {
+	m.LastListDeploymentsIn = input
 	return &m.ListDeployOut, nil
 }
 
@@ -46,7 +48,7 @@ func (m mockedCodedeploy) GetDeployment(*codedeploy.GetDeploymentInput) (*codede
 }
 
 var testCodeSvc = CodeDeployImpl{
-	svc: mockedCodedeploy{
+	svc: &mockedCodedeploy{
 		ListDeployOut: codedeploy.ListDeploymentsOutput{
 			Deployments: []*string{&testDeploy1, &testDeploy2},
 		},
@@ -69,6 +71,25 @@ func TestListDeployments(t *testing.T) {
 
 	assert.Nil(t, err, "Error should not exist")
 	assert.Equal(t, deployments, []*string{&testDeploy1, &testDeploy2})
+}
+
+func TestListDeploymentsIncludesBakingStatus(t *testing.T) {
+	mocked := testCodeSvc.svc.(*mockedCodedeploy)
+
+	_, err := testCodeSvc.ListDeployments(&codedeployApp, &codedeployGroup)
+
+	assert.Nil(t, err, "Error should not exist")
+
+	statuses := make([]string, 0)
+	for _, s := range mocked.LastListDeploymentsIn.IncludeOnlyStatuses {
+		statuses = append(statuses, *s)
+	}
+
+	assert.Contains(t, statuses, "Baking", "Baking status should be included so in-flight bake-time deployments are not missed")
+	assert.Contains(t, statuses, "InProgress")
+	assert.Contains(t, statuses, "Ready")
+	assert.Contains(t, statuses, "Created")
+	assert.Contains(t, statuses, "Queued")
 }
 
 func TestContinueDeployment(t *testing.T) {

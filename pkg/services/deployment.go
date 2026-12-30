@@ -1,9 +1,11 @@
 package services
 
 import (
+	"errors"
 	"time"
 
 	awssdk "github.com/aws/aws-sdk-go/aws"
+	ecssdk "github.com/aws/aws-sdk-go/service/ecs"
 
 	"github.com/piotrjaromin/ecs-go/pkg/aws"
 	"github.com/piotrjaromin/ecs-go/pkg/aws/codedeploy"
@@ -18,7 +20,18 @@ import (
 const (
 	VariantBlue  = "blue"
 	VariantGreen = "green"
+
+	// TaskSetStatusPrimary is the status reported by ECS for the TaskSet that
+	// is currently serving production traffic.
+	TaskSetStatusPrimary = "PRIMARY"
 )
+
+// ErrNoLiveVariant is returned by GetLiveVariant when the service does not
+// yet have a PRIMARY task set (e.g. it has never been deployed through
+// CodeDeploy). Callers that need a "no variant yet" fallback (like Deploy)
+// should check for this specific error with errors.Is instead of swallowing
+// every error GetLiveVariant can return.
+var ErrNoLiveVariant = errors.New("service has no live (PRIMARY) task set yet")
 
 type Deployment interface {
 	Deploy(clusterName, serviceName, image *string, imageIndex int, codedeployApp, codedeployGroup *string) (*DeployOutput, error)
@@ -32,7 +45,7 @@ type Deployment interface {
 	ForceContinueLatestDeployment(codedeployApp, codedeployGroup *string) (*ContinueLatestOutput, error)
 	WaitForState(deploymentId, state *string, waitTime int) (*WaitForStateOutput, error)
 	WaitForLatest(codedeployApp, codedeployGroup, state *string, waitTime int) (*WaitForStateOutput, error)
-	GetLiveVariant(clusterName, serviceName *string) (*string, error)
+	GetLiveVariant(clusterName, serviceName, codedeployApp, codedeployGroup *string) (*string, error)
 	TagImage(repositoryName, currentTag, newTag *string) error
 }
 
@@ -108,8 +121,13 @@ func (d DeploymentImpl) Deploy(clusterName, serviceName, image *string, imageInd
 	containerPort := strconv.FormatInt(*lb.ContainerPort, 10)
 
 	nextVariant := awssdk.String(VariantGreen)
-	// we are ignoring error, if it is first deployment there might not be existing variant
-	currentVariant, _ := d.GetLiveVariant(clusterName, serviceName)
+	currentVariant, err := d.GetLiveVariant(clusterName, serviceName, codedeployApp, codedeployGroup)
+	if err != nil && !errors.Is(err, ErrNoLiveVariant) {
+		// Any error other than "no live variant yet" (e.g. CodeDeploy API
+		// errors, an active deployment in progress, malformed target group
+		// data) is a real problem and must not be silently ignored.
+		return nil, err
+	}
 	if currentVariant == nil || *currentVariant == VariantGreen {
 		nextVariant = awssdk.String(VariantBlue)
 	}
@@ -257,21 +275,47 @@ func (d DeploymentImpl) getLatestDeployment(codedeployApp, codedeployGroup *stri
 	return &deploymentID, nil
 }
 
-func (d DeploymentImpl) GetLiveVariant(clusterName, serviceName *string) (*string, error) {
+func (d DeploymentImpl) GetLiveVariant(clusterName, serviceName, codedeployApp, codedeployGroup *string) (*string, error) {
+	// Ask CodeDeploy directly whether a deployment is actively in-flight.
+	// This is the authoritative source for "is a deployment in progress" -
+	// ECS TaskSets are a side-effect that can linger (e.g. an old TaskSet
+	// still DRAINING) well after CodeDeploy has already reached a terminal
+	// state (Succeeded/Failed/Stopped), so they must not be used to decide
+	// this.
+	activeDeployments, err := d.codedeploy.ListDeployments(codedeployApp, codedeployGroup)
+	if err != nil {
+		return nil, err
+	}
+	if len(activeDeployments) > 0 {
+		return nil, fmt.Errorf("Service is during deployment")
+	}
+
 	svc, err := d.ecs.GetService(clusterName, serviceName)
 	if err != nil {
 		return nil, err
 	}
-	if len(svc.TaskSets) > 1 {
-		return nil, fmt.Errorf("Service is during deployment")
-	}
+
 	if len(svc.TaskSets) == 0 {
-		return nil, fmt.Errorf("Service has no task set")
+		return nil, ErrNoLiveVariant
 	}
-	if len(svc.LoadBalancers) == 0 {
-		return nil, fmt.Errorf("Missing load balancers data in service")
+
+	var primary *ecssdk.TaskSet
+	for _, ts := range svc.TaskSets {
+		if ts.Status != nil && *ts.Status == TaskSetStatusPrimary {
+			primary = ts
+			break
+		}
 	}
-	tgArn := *svc.LoadBalancers[0].TargetGroupArn
+
+	if primary == nil {
+		return nil, ErrNoLiveVariant
+	}
+
+	if len(primary.LoadBalancers) == 0 {
+		return nil, fmt.Errorf("Missing load balancers data in primary task set")
+	}
+
+	tgArn := *primary.LoadBalancers[0].TargetGroupArn
 	if strings.Contains(tgArn, VariantBlue) {
 		return awssdk.String(VariantBlue), nil
 	}
